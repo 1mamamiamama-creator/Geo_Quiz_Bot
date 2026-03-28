@@ -1,8 +1,9 @@
-import os
 import logging
+import os
+from pathlib import Path
 from typing import Dict, List
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -15,6 +16,9 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent
+IMAGES_DIR = BASE_DIR / "images"
 
 QUESTIONS: List[Dict] = [
     {
@@ -153,12 +157,16 @@ WELCOME_TEXT = (
 
 INTRO_TEXT = (
     "Начинаем!\n\n"
-    "Выбирай ответ кнопкой ниже. "
-    "После каждого ответа этот же пост обновится следующим вопросом."
+    "Выбирай ответ кнопкой под картинкой. "
+    "После каждого ответа бот обновит и изображение, и вопрос."
 )
 
 
-def build_question_text(index: int) -> str:
+def get_question_image_path(index: int) -> Path:
+    return IMAGES_DIR / f"{index + 1:02d}.png"
+
+
+def build_question_caption(index: int) -> str:
     q = QUESTIONS[index]
     total = len(QUESTIONS)
     letters = ["A", "B", "C", "D"]
@@ -198,6 +206,35 @@ def result_text(score: int, total: int) -> str:
     )
 
 
+async def send_question_message(target, index: int):
+    image_path = get_question_image_path(index)
+    if not image_path.exists():
+        raise FileNotFoundError(f"Не найдена картинка для вопроса {index + 1}: {image_path}")
+
+    with image_path.open("rb") as image_file:
+        return await target.reply_photo(
+            photo=image_file,
+            caption=build_question_caption(index),
+            reply_markup=build_question_keyboard(index),
+        )
+
+
+async def edit_question_message(query, index: int) -> None:
+    image_path = get_question_image_path(index)
+    if not image_path.exists():
+        raise FileNotFoundError(f"Не найдена картинка для вопроса {index + 1}: {image_path}")
+
+    with image_path.open("rb") as image_file:
+        media = InputMediaPhoto(
+            media=image_file,
+            caption=build_question_caption(index),
+        )
+        await query.edit_message_media(
+            media=media,
+            reply_markup=build_question_keyboard(index),
+        )
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["current_q"] = 0
     context.user_data["score"] = 0
@@ -205,10 +242,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(WELCOME_TEXT)
     await update.message.reply_text(INTRO_TEXT)
 
-    quiz_message = await update.message.reply_text(
-        text=build_question_text(0),
-        reply_markup=build_question_keyboard(0),
-    )
+    quiz_message = await send_question_message(update.message, 0)
     context.user_data["quiz_message_id"] = quiz_message.message_id
 
 
@@ -220,10 +254,7 @@ async def handle_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if data == "restart":
         context.user_data["current_q"] = 0
         context.user_data["score"] = 0
-        await query.edit_message_text(
-            text=build_question_text(0),
-            reply_markup=build_question_keyboard(0),
-        )
+        await edit_question_message(query, 0)
         return
 
     try:
@@ -259,17 +290,25 @@ async def handle_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     context.user_data["current_q"] = next_q
 
     if next_q < len(QUESTIONS):
-        await query.edit_message_text(
-            text=build_question_text(next_q),
-            reply_markup=build_question_keyboard(next_q),
-        )
+        await edit_question_message(query, next_q)
     else:
         restart_keyboard = InlineKeyboardMarkup(
             [[InlineKeyboardButton("Пройти ещё раз", callback_data="restart")]]
         )
-        await query.edit_message_text(
-            text=result_text(score, len(QUESTIONS)),
+        await query.edit_message_caption(
+            caption=result_text(score, len(QUESTIONS)),
             reply_markup=restart_keyboard,
+        )
+
+
+def validate_images() -> None:
+    missing = []
+    for i in range(len(QUESTIONS)):
+        if not get_question_image_path(i).exists():
+            missing.append(f"{i + 1:02d}.png")
+    if missing:
+        raise RuntimeError(
+            "Не найдены картинки для вопросов: " + ", ".join(missing)
         )
 
 
@@ -277,6 +316,8 @@ def main() -> None:
     token = os.getenv("BOT_TOKEN")
     if not token:
         raise RuntimeError("Укажи токен бота в переменной окружения BOT_TOKEN")
+
+    validate_images()
 
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start))
